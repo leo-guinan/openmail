@@ -317,6 +317,87 @@ async def webhook_demo(request: Request):
     return {"status": "recorded"}
 
 
+@app.post("/webhooks/incoming")
+async def webhook_incoming(request: Request):
+    """
+    Unified webhook endpoint. Auto-detects the source and routes.
+
+    Handles:
+    - Loops events (has "type" field like "email.opened")
+    - Demo form submissions (has "business_type" or "pain_point")
+    - Generic outcomes (has "outcome_type")
+    - Custom events (has "event_name")
+
+    Wire everything to: https://openmail.metaspn.network/webhooks/incoming
+    """
+    body = await request.json()
+
+    # Detect source by payload structure
+
+    # Loops webhook: has "type" field like "email.opened"
+    if "type" in body and body["type"].startswith("email."):
+        event_type = body["type"]
+        outcome_map = {
+            "email.sent": "email_sent",
+            "email.delivered": "email_sent",
+            "email.opened": "opened",
+            "email.clicked": "clicked",
+        }
+        outcome_type = outcome_map.get(event_type)
+        if not outcome_type:
+            return {"status": "ignored", "source": "loops", "event_type": event_type}
+
+        email = body.get("email", body.get("recipient", ""))
+        if not email:
+            return {"status": "no_email"}
+
+        outcomes.record(
+            contact_email=email,
+            outcome_type=outcome_type,
+            metadata={"source": "loops", "event_type": event_type},
+        )
+        return {"status": "recorded", "source": "loops"}
+
+    # Explicit outcome: has "outcome_type"
+    if "outcome_type" in body:
+        email = body.get("contact_email", body.get("email", ""))
+        if not email:
+            return {"status": "no_email"}
+
+        outcomes.record(
+            contact_email=email,
+            outcome_type=body["outcome_type"],
+            arm_key=body.get("arm_key"),
+            metadata={"source": "explicit", **body.get("metadata", {})},
+        )
+        return {"status": "recorded", "source": "explicit"}
+
+    # Demo form submission: has "business_type" or "pain_point"
+    if "business_type" in body or "pain_point" in body or "businessName" in body:
+        email = body.get("email", body.get("email_address", ""))
+        if not email:
+            return {"status": "no_email"}
+
+        outcomes.record(
+            contact_email=email,
+            outcome_type="demo_request",
+            metadata={"source": "demo_form", **body},
+        )
+        return {"status": "recorded", "source": "demo_form"}
+
+    # Fallback: try to extract email and record as generic outcome
+    email = body.get("email", body.get("email_address", body.get("contact_email", "")))
+    if email:
+        outcomes.record(
+            contact_email=email,
+            outcome_type="email_sent",
+            metadata={"source": "unknown", "payload": body},
+        )
+        return {"status": "recorded", "source": "unknown"}
+
+    return {"status": "unrecognized", "hint": "Could not detect webhook source from payload"}
+
+
 # ---------------------------------------------------------------------------
 # Health
 # ---------------------------------------------------------------------------
