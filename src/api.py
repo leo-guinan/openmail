@@ -1,391 +1,184 @@
 """
-OpenMail API — Agent-native REST interface.
+OpenMail API — Agent-native interface for email optimization.
 
-Every operation the agent needs:
-- Create/manage subscribers
-- Create/manage sequences and emails
-- Create/manage forms
-- Enroll subscribers in sequences
-- Record outcomes
-- Get analytics and bandit stats
-- Run the queue worker
+The API works the same regardless of which email backend is plugged in.
+The adapter handles the backend-specific stuff.
+The intelligence layer handles optimization.
+
+Usage:
+    LOOPS_API_KEY=xxx python -m src.api
+    OPENMAIL_BACKEND=loops python -m src.api
+    OPENMAIL_BACKEND=ses AWS_ACCESS_KEY_ID=xxx python -m src.api
 """
 
-import json
 import os
-from datetime import datetime
+import json
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request, Form
-from fastapi.responses import HTMLResponse, RedirectResponse
-from pydantic import BaseModel, EmailStr
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
 
-from .db import init_db, get_db
-from .bandit import get_variant_for_email, update_outcome, get_variant_stats, get_network_insights
-from .queue import process_due_emails
-from .sender import validate_email, render_template
+from .core import bandit, outcomes
+from .adapters.base import EmailAdapter
+from .adapters.loops import LoopsAdapter
+from .adapters.ses import SESAdapter
 
-app = FastAPI(title="OpenMail", version="0.1.0")
+app = FastAPI(
+    title="OpenMail",
+    version="0.2.0",
+    description="Agent-native email platform with self-optimizing learning loops",
+)
 
-# Initialize database on startup
+# ---------------------------------------------------------------------------
+# Adapter selection
+# ---------------------------------------------------------------------------
+
+def get_adapter() -> EmailAdapter:
+    """Get the configured email adapter."""
+    backend = os.environ.get("OPENMAIL_BACKEND", "loops").lower()
+
+    if backend == "loops":
+        return LoopsAdapter()
+    elif backend == "ses":
+        return SESAdapter()
+    else:
+        raise ValueError(f"Unknown backend: {backend}. Use 'loops' or 'ses'.")
+
+
+# ---------------------------------------------------------------------------
+# Startup
+# ---------------------------------------------------------------------------
+
 @app.on_event("startup")
 async def startup():
-    init_db()
+    db_path = os.environ.get("OPENMAIL_DB")
+    bandit.init(db_path)
+    outcomes.init(db_path)
 
 
 # ---------------------------------------------------------------------------
 # Pydantic models
 # ---------------------------------------------------------------------------
 
-class SubscriberCreate(BaseModel):
+class ContactCreate(BaseModel):
     email: str
     first_name: Optional[str] = None
-    fields: Optional[dict] = {}
-    tags: Optional[list] = []
+    properties: Optional[dict] = {}
 
-class SequenceCreate(BaseModel):
-    name: str
-    description: Optional[str] = None
+class ContactUpdate(BaseModel):
+    properties: dict
 
-class EmailCreate(BaseModel):
-    position: int
-    send_delay_days: int = 0
+class EventSend(BaseModel):
+    email: str
+    event_name: str
+    properties: Optional[dict] = {}
 
-class VariantCreate(BaseModel):
-    subject: str
-    body: str
-    weight: float = 1.0
-
-class EnrollRequest(BaseModel):
-    subscriber_id: int
-    sequence_id: int
+class TransactionalSend(BaseModel):
+    email: str
+    template_id: str
+    data_variables: Optional[dict] = {}
 
 class OutcomeRecord(BaseModel):
-    subscriber_id: int
-    send_id: Optional[int] = None
-    outcome_type: str  # open, click, demo_page, demo_request, demo_completed, purchase
-    outcome_value: float = 1.0
+    contact_email: str
+    outcome_type: str  # opened, clicked, demo_page, demo_request, demo_completed, purchase
+    arm_key: Optional[str] = None
     metadata: Optional[dict] = {}
 
-class FormCreate(BaseModel):
-    name: str
-    sequence_id: Optional[int] = None
-    fields: Optional[list] = []
-    redirect_url: Optional[str] = None
+class BanditSelect(BaseModel):
+    arm_keys: list[str]
+    outcome_type: Optional[str] = "demo_request"
 
 
 # ---------------------------------------------------------------------------
-# Subscribers
+# Contacts
 # ---------------------------------------------------------------------------
 
-@app.post("/api/subscribers")
-async def create_subscriber(data: SubscriberCreate):
-    """Create or update a subscriber."""
-    if not validate_email(data.email):
-        raise HTTPException(400, "Invalid email address")
+@app.post("/api/contacts")
+async def create_contact(data: ContactCreate):
+    """Create a contact in the email backend + local store."""
+    adapter = get_adapter()
 
-    conn = get_db()
-    try:
-        # Upsert
-        conn.execute("""
-            INSERT INTO subscribers (email, first_name, fields, tags)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(email) DO UPDATE SET
-                first_name = COALESCE(excluded.first_name, subscribers.first_name),
-                fields = json_patch(COALESCE(subscribers.fields, '{}'), excluded.fields),
-                updated_at = CURRENT_TIMESTAMP
-        """, (data.email, data.first_name, json.dumps(data.fields), json.dumps(data.tags)))
-        conn.commit()
+    # Create in backend
+    result = await adapter.create_contact(data.email, data.first_name, data.properties)
 
-        sub = conn.execute("SELECT * FROM subscribers WHERE email = ?", (data.email,)).fetchone()
-        return dict(sub)
-    finally:
-        conn.close()
+    # Store locally for outcome tracking
+    outcomes.upsert_contact(data.email, data.first_name, data.properties)
+
+    return result
 
 
-@app.get("/api/subscribers")
-async def list_subscribers(tag: str = None, limit: int = 50):
-    """List subscribers, optionally filtered by tag."""
-    conn = get_db()
-    try:
-        if tag:
-            rows = conn.execute(
-                "SELECT * FROM subscribers WHERE tags LIKE ? ORDER BY created_at DESC LIMIT ?",
-                (f'%"{tag}"%', limit)
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM subscribers ORDER BY created_at DESC LIMIT ?",
-                (limit,)
-            ).fetchall()
-        return {"subscribers": [dict(r) for r in rows]}
-    finally:
-        conn.close()
+@app.patch("/api/contacts/{email}")
+async def update_contact(email: str, data: ContactUpdate):
+    """Update a contact's properties."""
+    adapter = get_adapter()
+    result = await adapter.update_contact(email, data.properties)
+    outcomes.upsert_contact(email, properties=data.properties)
+    return result
 
 
-@app.get("/api/subscribers/{subscriber_id}")
-async def get_subscriber(subscriber_id: int):
-    """Get a subscriber by ID."""
-    conn = get_db()
-    try:
-        sub = conn.execute("SELECT * FROM subscribers WHERE id = ?", (subscriber_id,)).fetchone()
-        if not sub:
-            raise HTTPException(404, "Subscriber not found")
-        return dict(sub)
-    finally:
-        conn.close()
+@app.get("/api/contacts/{email}")
+async def get_contact(email: str):
+    """Get a contact with local + backend data."""
+    adapter = get_adapter()
+    backend_contact = await adapter.find_contact(email)
+    local_contact = outcomes.get_contact(email)
+    return {"backend": backend_contact, "local": local_contact}
+
+
+@app.get("/api/contacts")
+async def list_contacts(limit: int = 50, offset: int = 0):
+    """List contacts."""
+    adapter = get_adapter()
+    contacts = await adapter.list_contacts(limit=limit, offset=offset)
+    return {"contacts": contacts, "adapter": adapter.get_name()}
 
 
 # ---------------------------------------------------------------------------
-# Sequences
+# Events (sequence triggers)
 # ---------------------------------------------------------------------------
 
-@app.post("/api/sequences")
-async def create_sequence(data: SequenceCreate):
-    """Create a new email sequence."""
-    conn = get_db()
-    try:
-        cur = conn.execute("INSERT INTO sequences (name, description) VALUES (?, ?)", (data.name, data.description))
-        conn.commit()
-        seq = conn.execute("SELECT * FROM sequences WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return dict(seq)
-    finally:
-        conn.close()
-
-
-@app.get("/api/sequences")
-async def list_sequences():
-    """List all sequences."""
-    conn = get_db()
-    try:
-        rows = conn.execute("SELECT * FROM sequences ORDER BY created_at DESC").fetchall()
-        result = []
-        for seq in rows:
-            d = dict(seq)
-            email_count = conn.execute("SELECT COUNT(*) as c FROM emails WHERE sequence_id = ?", (seq["id"],)).fetchone()["c"]
-            enrollment_count = conn.execute("SELECT COUNT(*) as c FROM enrollments WHERE sequence_id = ?", (seq["id"],)).fetchone()["c"]
-            d["email_count"] = email_count
-            d["enrollment_count"] = enrollment_count
-            result.append(d)
-        return {"sequences": result}
-    finally:
-        conn.close()
-
-
-@app.get("/api/sequences/{sequence_id}")
-async def get_sequence(sequence_id: int):
-    """Get sequence with its emails and variants."""
-    conn = get_db()
-    try:
-        seq = conn.execute("SELECT * FROM sequences WHERE id = ?", (sequence_id,)).fetchone()
-        if not seq:
-            raise HTTPException(404, "Sequence not found")
-
-        emails = conn.execute(
-            "SELECT * FROM emails WHERE sequence_id = ? ORDER BY position",
-            (sequence_id,)
-        ).fetchall()
-
-        result = dict(seq)
-        result["emails"] = []
-        for email in emails:
-            ed = dict(email)
-            variants = conn.execute("SELECT * FROM variants WHERE email_id = ?", (email["id"],)).fetchall()
-            ed["variants"] = [dict(v) for v in variants]
-            result["emails"].append(ed)
-
-        return result
-    finally:
-        conn.close()
-
-
-# ---------------------------------------------------------------------------
-# Emails & Variants
-# ---------------------------------------------------------------------------
-
-@app.post("/api/sequences/{sequence_id}/emails")
-async def create_email(sequence_id: int, data: EmailCreate):
-    """Add an email position to a sequence."""
-    conn = get_db()
-    try:
-        # Verify sequence exists
-        seq = conn.execute("SELECT id FROM sequences WHERE id = ?", (sequence_id,)).fetchone()
-        if not seq:
-            raise HTTPException(404, "Sequence not found")
-
-        cur = conn.execute(
-            "INSERT INTO emails (sequence_id, position, send_delay_days) VALUES (?, ?, ?)",
-            (sequence_id, data.position, data.send_delay_days)
-        )
-        conn.commit()
-        email = conn.execute("SELECT * FROM emails WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return dict(email)
-    finally:
-        conn.close()
-
-
-@app.post("/api/emails/{email_id}/variants")
-async def create_variant(email_id: int, data: VariantCreate):
-    """Add a variant (subject + body) to an email position."""
-    conn = get_db()
-    try:
-        email = conn.execute("SELECT id FROM emails WHERE id = ?", (email_id,)).fetchone()
-        if not email:
-            raise HTTPException(404, "Email not found")
-
-        cur = conn.execute(
-            "INSERT INTO variants (email_id, subject, body, weight) VALUES (?, ?, ?, ?)",
-            (email_id, data.subject, data.body, data.weight)
-        )
-        conn.commit()
-
-        # Initialize bandit state for this variant
-        for outcome_type in ["demo_request", "click", "open"]:
-            conn.execute(
-                "INSERT INTO bandit_state (variant_id, outcome_type) VALUES (?, ?)",
-                (cur.lastrowid, outcome_type)
-            )
-        conn.commit()
-
-        variant = conn.execute("SELECT * FROM variants WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return dict(variant)
-    finally:
-        conn.close()
-
-
-# ---------------------------------------------------------------------------
-# Enrollments
-# ---------------------------------------------------------------------------
-
-@app.post("/api/enroll")
-async def enroll_subscriber(data: EnrollRequest):
-    """Enroll a subscriber in a sequence."""
-    conn = get_db()
-    try:
-        # Check subscriber exists
-        sub = conn.execute("SELECT id FROM subscribers WHERE id = ?", (data.subscriber_id,)).fetchone()
-        if not sub:
-            raise HTTPException(404, "Subscriber not found")
-
-        # Check sequence exists
-        seq = conn.execute("SELECT id FROM sequences WHERE id = ?", (data.sequence_id,)).fetchone()
-        if not seq:
-            raise HTTPException(404, "Sequence not found")
-
-        # Upsert enrollment
-        conn.execute("""
-            INSERT INTO enrollments (subscriber_id, sequence_id)
-            VALUES (?, ?)
-            ON CONFLICT(subscriber_id, sequence_id) DO UPDATE SET
-                status = 'active',
-                current_position = 0,
-                enrolled_at = CURRENT_TIMESTAMP
-        """, (data.subscriber_id, data.sequence_id))
-        conn.commit()
-
-        enrollment = conn.execute(
-            "SELECT * FROM enrollments WHERE subscriber_id = ? AND sequence_id = ?",
-            (data.subscriber_id, data.sequence_id)
-        ).fetchone()
-        return dict(enrollment)
-    finally:
-        conn.close()
-
-
-# ---------------------------------------------------------------------------
-# Forms
-# ---------------------------------------------------------------------------
-
-@app.post("/api/forms")
-async def create_form(data: FormCreate):
-    """Create a form endpoint that auto-enrolls subscribers."""
-    conn = get_db()
-    try:
-        cur = conn.execute(
-            "INSERT INTO forms (name, sequence_id, fields, redirect_url) VALUES (?, ?, ?, ?)",
-            (data.name, data.sequence_id, json.dumps(data.fields), data.redirect_url)
-        )
-        conn.commit()
-        form = conn.execute("SELECT * FROM forms WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return dict(form)
-    finally:
-        conn.close()
-
-
-@app.get("/api/forms")
-async def list_forms():
-    """List all forms."""
-    conn = get_db()
-    try:
-        rows = conn.execute("SELECT * FROM forms ORDER BY created_at DESC").fetchall()
-        return {"forms": [dict(r) for r in rows]}
-    finally:
-        conn.close()
-
-
-@app.post("/forms/{form_id}/submit")
-async def submit_form(form_id: int, request: Request):
+@app.post("/api/events")
+async def send_event(data: EventSend):
     """
-    Handle form submission. Creates subscriber, enrolls in sequence, redirects.
+    Send an event to trigger a sequence.
 
-    This is the endpoint that HTML forms POST to.
+    In Loops, this triggers a "Loop" (automated sequence).
+    In SES, this returns an error (use transactional instead).
+
+    The bandit can be used to select which event variant to send.
     """
-    conn = get_db()
-    try:
-        form = conn.execute("SELECT * FROM forms WHERE id = ? AND active = 1", (form_id,)).fetchone()
-        if not form:
-            raise HTTPException(404, "Form not found")
+    adapter = get_adapter()
 
-        # Parse form data
-        body = await request.form()
-        form_data = dict(body)
+    if not adapter.get_capabilities().get("events"):
+        raise HTTPException(400, f"Adapter '{adapter.get_name()}' does not support events. Use /api/transactional.")
 
-        email = form_data.get("email_address", "").strip()
-        if not email or not validate_email(email):
-            raise HTTPException(400, "Valid email required")
+    # Enrich event with local contact data
+    local = outcomes.get_contact(data.email)
+    enriched_properties = {**(local or {}).get("properties", {}), **(data.properties or {})}
 
-        first_name = form_data.get("first_name", form_data.get("name", "")).strip() or None
+    result = await adapter.send_event(data.email, data.event_name, enriched_properties)
 
-        # Extract custom fields
-        custom_fields = {}
-        for key, value in form_data.items():
-            if key.startswith("fields[") and key.endswith("]"):
-                field_name = key[7:-1]
-                custom_fields[field_name] = value
-            elif key not in ("email_address", "first_name", "name"):
-                custom_fields[key] = value
+    # Record that we sent something
+    outcomes.record(data.email, "email_sent", metadata={"event_name": data.event_name})
 
-        # Create/update subscriber
-        conn.execute("""
-            INSERT INTO subscribers (email, first_name, fields)
-            VALUES (?, ?, ?)
-            ON CONFLICT(email) DO UPDATE SET
-                first_name = COALESCE(excluded.first_name, subscribers.first_name),
-                fields = json_patch(COALESCE(subscribers.fields, '{}'), excluded.fields),
-                updated_at = CURRENT_TIMESTAMP
-        """, (email, first_name, json.dumps(custom_fields)))
-        conn.commit()
+    return result
 
-        sub = conn.execute("SELECT id FROM subscribers WHERE email = ?", (email,)).fetchone()
 
-        # Auto-enroll in sequence if form has one
-        if form["sequence_id"]:
-            conn.execute("""
-                INSERT INTO enrollments (subscriber_id, sequence_id)
-                VALUES (?, ?)
-                ON CONFLICT(subscriber_id, sequence_id) DO UPDATE SET
-                    status = 'active',
-                    current_position = 0,
-                    enrolled_at = CURRENT_TIMESTAMP
-            """, (sub["id"], form["sequence_id"]))
-            conn.commit()
+# ---------------------------------------------------------------------------
+# Transactional emails
+# ---------------------------------------------------------------------------
 
-        # Redirect
-        redirect_url = form["redirect_url"] or "/"
-        return RedirectResponse(url=redirect_url, status_code=302)
+@app.post("/api/transactional")
+async def send_transactional(data: TransactionalSend):
+    """Send a transactional email."""
+    adapter = get_adapter()
+    result = await adapter.send_transactional(data.email, data.template_id, data.data_variables)
 
-    finally:
-        conn.close()
+    if result.get("success"):
+        outcomes.record(data.email, "email_sent", metadata={"template_id": data.template_id})
+
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -394,151 +187,134 @@ async def submit_form(form_id: int, request: Request):
 
 @app.post("/api/outcomes")
 async def record_outcome(data: OutcomeRecord):
-    """Record an outcome signal."""
-    conn = get_db()
-    try:
-        conn.execute("""
-            INSERT INTO outcomes (subscriber_id, send_id, outcome_type, outcome_value, metadata)
-            VALUES (?, ?, ?, ?, ?)
-        """, (data.subscriber_id, data.send_id, data.outcome_type, data.outcome_value, json.dumps(data.metadata)))
+    """
+    Record an outcome signal.
 
-        # Update bandit if we have a send_id
-        if data.send_id:
-            send = conn.execute("SELECT variant_id FROM sends WHERE id = ?", (data.send_id,)).fetchone()
-            if send:
-                is_success = data.outcome_type in ("demo_request", "demo_completed", "purchase")
-                update_outcome(send["variant_id"], data.outcome_type, is_success)
-
-        # Update subscriber engagement score
-        conn.execute("""
-            UPDATE subscribers
-            SET engagement_score = engagement_score + ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-        """, (data.outcome_value, data.subscriber_id))
-
-        conn.commit()
-        return {"status": "recorded"}
-    finally:
-        conn.close()
+    This is the core of the learning loop.
+    Each outcome updates the bandit and the contact's engagement score.
+    """
+    outcomes.record(
+        contact_email=data.contact_email,
+        outcome_type=data.outcome_type,
+        arm_key=data.arm_key,
+        metadata=data.metadata,
+    )
+    return {"status": "recorded", "outcome_type": data.outcome_type}
 
 
 @app.get("/api/outcomes/stats")
-async def outcome_stats(outcome_type: str = "demo_request", email_id: int = None):
-    """Get outcome statistics, optionally per email."""
-    conn = get_db()
-    try:
-        if email_id:
-            stats = get_variant_stats(email_id, outcome_type)
-            return {"email_id": email_id, "outcome_type": outcome_type, "variants": stats}
-        else:
-            # Global stats
-            total = conn.execute(
-                "SELECT COUNT(*) as c FROM outcomes WHERE outcome_type = ?",
-                (outcome_type,)
-            ).fetchone()["c"]
-            by_day = conn.execute("""
-                SELECT DATE(created_at) as day, COUNT(*) as count
-                FROM outcomes WHERE outcome_type = ?
-                GROUP BY DATE(created_at) ORDER BY day DESC LIMIT 30
-            """, (outcome_type,)).fetchall()
-            return {
-                "outcome_type": outcome_type,
-                "total": total,
-                "by_day": [dict(r) for r in by_day],
-            }
-    finally:
-        conn.close()
+async def outcome_stats(outcome_type: str = None):
+    """Get outcome statistics."""
+    return outcomes.get_stats(outcome_type)
+
+
+@app.get("/api/outcomes/{email}")
+async def contact_outcomes(email: str):
+    """Get the full outcome journey for a contact."""
+    return {"email": email, "journey": outcomes.get_contact_journey(email)}
 
 
 # ---------------------------------------------------------------------------
-# Analytics
+# Bandit
 # ---------------------------------------------------------------------------
 
-@app.get("/api/analytics/overview")
-async def analytics_overview():
-    """High-level analytics."""
-    conn = get_db()
-    try:
-        subscribers = conn.execute("SELECT COUNT(*) as c FROM subscribers").fetchone()["c"]
-        sequences = conn.execute("SELECT COUNT(*) as c FROM sequences").fetchone()["c"]
-        sends = conn.execute("SELECT COUNT(*) as c FROM sends").fetchone()["c"]
-        opens = conn.execute("SELECT COUNT(*) as c FROM sends WHERE opened_at IS NOT NULL").fetchone()["c"]
-        clicks = conn.execute("SELECT COUNT(*) as c FROM sends WHERE clicked_at IS NOT NULL").fetchone()["c"]
-        outcomes = conn.execute("SELECT COUNT(*) as c FROM outcomes").fetchone()["c"]
-        demo_requests = conn.execute(
-            "SELECT COUNT(*) as c FROM outcomes WHERE outcome_type = 'demo_request'"
-        ).fetchone()["c"]
+@app.post("/api/bandit/select")
+async def bandit_select(data: BanditSelect):
+    """
+    Select the best arm using Thompson sampling.
 
-        return {
-            "subscribers": subscribers,
-            "sequences": sequences,
-            "total_sends": sends,
-            "opens": opens,
-            "clicks": clicks,
-            "total_outcomes": outcomes,
-            "demo_requests": demo_requests,
-            "open_rate": round(opens / sends * 100, 1) if sends else 0,
-            "click_rate": round(clicks / sends * 100, 1) if sends else 0,
-        }
-    finally:
-        conn.close()
+    Use this to pick which variant to send:
+      bandit_select({"arm_keys": ["subject_a", "subject_b"], "outcome_type": "demo_request"})
+      → returns {"arm_key": "subject_b"}  (whichever has highest sampled value)
+    """
+    selected = bandit.select_arm(data.arm_keys, data.outcome_type)
+    stats = bandit.get_stats(selected, data.outcome_type)
+    return {"selected": selected, "stats": stats}
 
 
-@app.get("/api/analytics/sequence/{sequence_id}")
-async def analytics_sequence(sequence_id: int):
-    """Analytics for a specific sequence."""
-    conn = get_db()
-    try:
-        enrollments = conn.execute(
-            "SELECT COUNT(*) as c FROM enrollments WHERE sequence_id = ?",
-            (sequence_id,)
-        ).fetchone()["c"]
-        completed = conn.execute(
-            "SELECT COUNT(*) as c FROM enrollments WHERE sequence_id = ? AND status = 'completed'",
-            (sequence_id,)
-        ).fetchone()["c"]
-        sends = conn.execute("""
-            SELECT COUNT(*) as c FROM sends s
-            JOIN enrollments e ON e.id = s.enrollment_id
-            WHERE e.sequence_id = ?
-        """, (sequence_id,)).fetchone()["c"]
+@app.get("/api/bandit/leaderboard")
+async def bandit_leaderboard(outcome_type: str = "demo_request", min_pulls: int = 5):
+    """Get the top-performing arms."""
+    return {"arms": bandit.get_leaderboard(outcome_type, min_pulls)}
 
-        # Per-position stats
-        positions = conn.execute("""
-            SELECT
-                s.email_position,
-                COUNT(*) as sent,
-                SUM(CASE WHEN s.opened_at IS NOT NULL THEN 1 ELSE 0 END) as opens,
-                SUM(CASE WHEN s.clicked_at IS NOT NULL THEN 1 ELSE 0 END) as clicks
-            FROM sends s
-            JOIN enrollments e ON e.id = s.enrollment_id
-            WHERE e.sequence_id = ?
-            GROUP BY s.email_position
-            ORDER BY s.email_position
-        """, (sequence_id,)).fetchall()
 
-        return {
-            "sequence_id": sequence_id,
-            "enrollments": enrollments,
-            "completed": completed,
-            "completion_rate": round(completed / enrollments * 100, 1) if enrollments else 0,
-            "total_sends": sends,
-            "positions": [dict(p) for p in positions],
-        }
-    finally:
-        conn.close()
+@app.post("/api/bandit/export")
+async def bandit_export(outcome_type: str = "demo_request"):
+    """Export bandit state for sharing between cities."""
+    return bandit.export_state(outcome_type)
+
+
+@app.post("/api/bandit/import")
+async def bandit_import(state: dict, weight: float = 0.2):
+    """Import bandit state from another city."""
+    bandit.import_state(state, weight)
+    return {"status": "imported", "arms": len(state.get("arms", []))}
 
 
 # ---------------------------------------------------------------------------
-# Worker
+# Webhooks (for receiving outcomes from email backend)
 # ---------------------------------------------------------------------------
 
-@app.post("/api/worker/run")
-async def run_worker_once():
-    """Run the queue worker once. For cron or manual triggers."""
-    stats = process_due_emails()
-    return stats
+@app.post("/webhooks/loops")
+async def webhook_loops(request: Request):
+    """
+    Receive webhook events from Loops.
+
+    Loops can send webhooks for: email sent, opened, clicked, etc.
+    We translate these into outcome signals.
+    """
+    body = await request.json()
+    event_type = body.get("type", "")
+
+    # Map Loops event types to our outcome types
+    outcome_map = {
+        "email.sent": "email_sent",
+        "email.delivered": "email_sent",  # Treat delivered same as sent
+        "email.opened": "opened",
+        "email.clicked": "clicked",
+        "email.complained": None,  # Skip complaints
+        "email.hard_bounced": None,  # Skip bounces
+    }
+
+    outcome_type = outcome_map.get(event_type)
+    if not outcome_type:
+        return {"status": "ignored", "event_type": event_type}
+
+    email = body.get("email", body.get("recipient", ""))
+    if not email:
+        return {"status": "no_email"}
+
+    outcomes.record(
+        contact_email=email,
+        outcome_type=outcome_type,
+        metadata={"source": "loops_webhook", "event_type": event_type},
+    )
+
+    return {"status": "recorded"}
+
+
+@app.post("/webhooks/demo")
+async def webhook_demo(request: Request):
+    """
+    Receive webhook from demo page form submissions.
+
+    Wire this up to the aiforlancaster.com/demo form or any
+    form that indicates a demo request.
+    """
+    body = await request.json()
+    email = body.get("email", body.get("email_address", ""))
+    business_type = body.get("business_type", body.get("fields", {}).get("business_type", ""))
+
+    if not email:
+        return {"status": "no_email"}
+
+    outcomes.record(
+        contact_email=email,
+        outcome_type="demo_request",
+        metadata={"source": "demo_webhook", "business_type": business_type},
+    )
+
+    return {"status": "recorded"}
 
 
 # ---------------------------------------------------------------------------
@@ -547,7 +323,13 @@ async def run_worker_once():
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "version": "0.1.0"}
+    adapter = get_adapter()
+    return {
+        "status": "ok",
+        "version": "0.2.0",
+        "backend": adapter.get_name(),
+        "capabilities": adapter.get_capabilities(),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -556,4 +338,7 @@ async def health():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8900)))
+    port = int(os.environ.get("PORT", 8900))
+    print(f"OpenMail starting on port {port}")
+    print(f"Backend: {os.environ.get('OPENMAIL_BACKEND', 'loops')}")
+    uvicorn.run(app, host="0.0.0.0", port=port)

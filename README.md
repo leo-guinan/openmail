@@ -1,64 +1,174 @@
-# OpenMail — Agent-Native Email Platform
+# OpenMail
 
-Self-optimizing email sequences for local business distribution.
-Built for the aiforlancaster.com model. Forkable for any town.
+Agent-native email platform with self-optimizing learning loops.
+Plugs into any email backend. Learns from business outcomes.
 
 ## What This Is
 
-An email platform where an AI agent IS the interface. No UI required.
-Create sequences, compose emails, configure automations — all via API.
-The system learns from business outcomes (not opens) and optimizes automatically.
+An intelligence layer that sits between your agent and your email service.
+The agent sends events. The backend sends emails. OpenMail tracks what
+actually converts and optimizes automatically.
+
+```
+Agent API → Intelligence Layer → Email Backend → Outcomes → Bandit → Smarter next send
+```
 
 ## Architecture
 
 ```
-Form submission
-  → Subscriber created
-  → Enrolled in sequence
-  → Queue worker picks up next email
-  → Thompson sampler selects best variant
-  → SES sends email
-  → Outcome tracked (open → click → demo → sale)
-  → Bandit updates probabilities
-  → Next send is smarter
+┌─────────────────────────────────────────────────────┐
+│                   Agent API (FastAPI)                │
+│  create_contact, send_event, record_outcome, ...    │
+└──────────────────────┬──────────────────────────────┘
+                       │
+┌──────────────────────▼──────────────────────────────┐
+│               Intelligence Layer                     │
+│  ┌─────────────────┐  ┌──────────────────────────┐  │
+│  │ Thompson Bandit  │  │ Outcome Tracker          │  │
+│  │ Picks best       │  │ email → click → demo     │  │
+│  │ variant per send │  │ → purchase signal chain  │  │
+│  └─────────────────┘  └──────────────────────────┘  │
+└──────────────────────┬──────────────────────────────┘
+                       │
+┌──────────────────────▼──────────────────────────────┐
+│              Backend Adapter (swappable)             │
+│  ┌──────────┐  ┌─────┐  ┌───────┐  ┌─────────────┐ │
+│  │  Loops   │  │ SES │  │  Kit  │  │  Your Own   │ │
+│  └──────────┘  └─────┘  └───────┘  └─────────────┘ │
+└─────────────────────────────────────────────────────┘
 ```
 
-## Stack
+## Backends
 
-- **Database:** SQLite (migrate to Postgres when needed)
-- **API:** FastAPI (Python)
-- **Email sending:** AWS SES
-- **Learning engine:** Thompson sampling multi-armed bandit
-- **Queue:** SQLite-backed job queue (simple, no Redis needed)
+| Backend | Sequences | Transactional | Events | A/B | Setup |
+|---------|-----------|---------------|--------|-----|-------|
+| **Loops** | ✅ | ✅ | ✅ | ✅ | Set `LOOPS_API_KEY` |
+| **SES** | ❌ (OpenMail) | ✅ | ❌ | ❌ (OpenMail) | Set AWS creds |
+| **Kit** | 🚧 | 🚧 | 🚧 | 🚧 | Coming soon |
+| **Mailgun** | 🚧 | 🚧 | 🚧 | 🚧 | Coming soon |
 
-## Components
+To add a backend, implement `src/adapters/base.py::EmailAdapter`.
 
-| Component | File | Description |
-|-----------|------|-------------|
-| Database | `src/db.py` | Schema + migrations |
-| Models | `src/models.py` | Subscriber, Sequence, Email, Send, Outcome |
-| API | `src/api.py` | REST endpoints for agent + form submissions |
-| Sender | `src/sender.py` | SES integration |
-| Queue | `src/queue.py` | Email scheduling + delivery |
-| Bandit | `src/bandit.py` | Thompson sampling optimizer |
-| Outcomes | `src/outcomes.py` | Outcome tracking + signal chain |
-| Fork | `src/fork.py` | Multi-tenant support for forked cities |
+## The Learning Loop
+
+```
+1. Agent sends event → backend enrolls contact in sequence
+2. Backend sends email → webhook back to OpenMail
+3. OpenMail records outcome (opened → clicked → demo → sale)
+4. Bandit updates probabilities
+5. Next send uses the winning variant
+6. Repeat. Gets smarter every cycle.
+```
+
+**What the bandit optimizes:**
+- Subject lines
+- Content variants
+- Send timing
+- Sequence length
+- Business-type segmentation
+
+**What it optimizes FOR:**
+- Not opens (vanity metric)
+- Not clicks (weak signal)
+- **Demo requests** (strong signal)
+- **Purchases** (strongest signal)
 
 ## Quick Start
 
 ```bash
-pip install fastapi uvicorn boto3 aiosqlite
+pip install fastapi uvicorn httpx
+
+# With Loops
+export LOOPS_API_KEY=your_key
+export OPENMAIL_BACKEND=loops
+python -m src.api
+
+# With AWS SES
+export AWS_ACCESS_KEY_ID=xxx
+export AWS_SECRET_ACCESS_KEY=xxx
+export OPENMAIL_BACKEND=ses
 python -m src.api
 ```
 
-## Design Decisions
+## API Endpoints
 
-1. **Plain text only.** HTML emails are a deliverability risk and a maintenance burden. Plain text converts better for local business audiences.
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/contacts` | POST | Create a contact |
+| `/api/contacts/{email}` | GET | Get a contact |
+| `/api/events` | POST | Send event to trigger sequence |
+| `/api/transactional` | POST | Send one-off email |
+| `/api/outcomes` | POST | Record outcome signal |
+| `/api/outcomes/stats` | GET | Get outcome statistics |
+| `/api/bandit/select` | POST | Select best variant |
+| `/api/bandit/leaderboard` | GET | Top-performing variants |
+| `/api/bandit/export` | POST | Export learning data |
+| `/api/bandit/import` | POST | Import from another city |
+| `/webhooks/loops` | POST | Receive Loops webhooks |
+| `/webhooks/demo` | POST | Receive demo form submissions |
+| `/api/health` | GET | Health check |
 
-2. **Outcome-weighted learning.** Opens are noise. Demo bookings are signal. The bandit optimizes for the strongest outcome available in the chain.
+## Fork Model
 
-3. **Per-subscriber send time.** Learned from engagement history, not guessed from averages.
+Each city gets its own OpenMail instance. Learning propagates through
+exported bandit state — not subscriber data.
 
-4. **Forkable.** Each city gets its own instance. Learning propagates through shared templates, not shared data.
+```
+Lancaster (3 months of data)
+  → export_bandit_state()
+  → Dayton imports with 20% weight
+  → Dayton starts smarter than cold
+```
 
-5. **Agent-first API.** Every operation is a REST endpoint. The agent composes the emails, sets the delays, configures the triggers. No UI needed.
+## For the aiforlancaster.com Model
+
+1. Set up Loops with your event triggers and sequences
+2. Point OpenMail at Loops: `OPENMAIL_BACKEND=loops`
+3. Wire demo page form to `/webhooks/demo`
+4. Agent creates contacts and sends events via API
+5. Bandit learns which emails convert to demos
+6. Fork for next city: export → import → localizes
+
+## Adding a Backend
+
+```python
+from src.adapters.base import EmailAdapter
+
+class MyBackend(EmailAdapter):
+    def get_name(self) -> str:
+        return "my_backend"
+
+    def get_capabilities(self) -> dict:
+        return {"sequences": True, "transactional": True, ...}
+
+    async def create_contact(self, email, first_name=None, properties=None):
+        # Call your backend's API
+        ...
+
+    async def send_event(self, email, event_name, properties=None):
+        # Trigger your backend's sequence
+        ...
+
+    # ... implement all methods from base.py
+```
+
+Register in `src/__init__.py` and you're done.
+
+## Files
+
+```
+src/
+├── api.py              # FastAPI server (agent interface)
+├── core/
+│   ├── bandit.py       # Thompson sampling multi-armed bandit
+│   └── outcomes.py     # Outcome tracking + signal chain
+├── adapters/
+│   ├── base.py         # Abstract adapter interface
+│   ├── loops.py        # Loops.so adapter
+│   └── ses.py          # AWS SES adapter
+└── __init__.py
+```
+
+## License
+
+MIT
